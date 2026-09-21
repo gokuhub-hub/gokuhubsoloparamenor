@@ -1,0 +1,1046 @@
+-- ==========================================
+-- TOM HUB | Block Spin (WindUI + Exact Juix Features)
+-- Created by luis dev (Modified with Juix Logic)
+-- ==========================================
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local Camera = Workspace.CurrentCamera
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
+local Debris = game:GetService("Debris")
+
+local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+
+local Window = WindUI:CreateWindow({
+    Title = "TOM HUB | Block Spin",
+    Icon = "",
+    Size = UDim2.fromOffset(480, 360),
+    Theme = "Dark",
+    Acrylic = true,
+    Transparent = false,
+})
+
+local TabGeneral = Window:Tab({ Title = "GENERAL", Icon = "house" })
+local TabCombat = Window:Tab({ Title = "COMBAT", Icon = "crosshair" })
+local TabPlayer = Window:Tab({ Title = "PLAYER", Icon = "user" })
+local TabSettings = Window:Tab({ Title = "SETTINGS", Icon = "settings" })
+
+-- ==========================================
+-- CREATOR INFO
+-- ==========================================
+TabGeneral:Section({ Title = "Hub Information" })
+TabGeneral:Paragraph({
+    Title = "Created by luis dev",
+    Desc = "TOM HUB - Juix Edition",
+})
+
+-- ==========================================
+-- JUIX UTILS & VARIABLES
+-- ==========================================
+local fovLines = {}
+local fovEnabled = false
+local FOVRadius = 120
+local numLines = 64
+
+local SilentAimEnabled = false
+local VisualLockEnabled = false
+local CurrentLockedTarget = nil
+
+local TargetTracerLine = Drawing.new("Line")
+TargetTracerLine.Thickness = 1.2
+TargetTracerLine.Color = Color3.fromRGB(255, 50, 50)
+TargetTracerLine.Transparency = 0.8
+TargetTracerLine.Visible = false
+
+local BoxTracerLines = {}
+pcall(function()
+    if Drawing and Drawing.new then
+        for i = 1, 4 do
+            local line = Drawing.new("Line")
+            line.Thickness = 1.2
+            line.Color = Color3.fromRGB(255, 255, 255)
+            line.Visible = false
+            table.insert(BoxTracerLines, line)
+        end
+    end
+end)
+
+local FOVCircle
+pcall(function()
+    FOVCircle = Drawing.new("Circle")
+    FOVCircle.Color = Color3.fromRGB(255, 255, 255)
+    FOVCircle.Thickness = 1.4
+    FOVCircle.NumSides = numLines
+    FOVCircle.Filled = false
+    FOVCircle.Transparency = 0.3
+    FOVCircle.Radius = FOVRadius
+    FOVCircle.Visible = false
+end)
+
+-- Velocity Tracking (Juix Style)
+local VelocityCache = {}
+RunService.Heartbeat:Connect(function()
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= LocalPlayer and pl.Character then
+            local root = pl.Character:FindFirstChild("HumanoidRootPart")
+            local hum = pl.Character:FindFirstChild("Humanoid")
+            if root and hum and hum.Health > 0 then
+                VelocityCache[pl] = VelocityCache[pl] or {}
+                table.insert(VelocityCache[pl], {time = os.clock(), pos = root.Position})
+                if #VelocityCache[pl] > 6 then table.remove(VelocityCache[pl], 1) end
+            else
+                VelocityCache[pl] = nil
+            end
+        end
+    end
+end)
+
+local function getPing()
+    local pGui = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pGui then return 0.2 end
+    local stats = pGui:FindFirstChild("NetworkStats")
+    if not stats then return 0.2 end
+    local pingLabel = stats:FindFirstChild("PingLabel")
+    if not pingLabel then return 0.2 end
+    local ms = tonumber(pingLabel.Text:match("%d+"))
+    if not ms then return 0.2 end
+    local ping = ms / 1000
+    return (ping >= 0 and ping <= 2) and ping or 0.2
+end
+
+local function calculateVelocity(pl)
+    local data = VelocityCache[pl]
+    if not data or #data < 2 then return Vector3.zero end
+    local vel = Vector3.zero
+    local count = 0
+    for i = 2, #data do
+        local dt = data[i].time - data[i - 1].time
+        if dt > 0 then
+            vel = vel + (data[i].pos - data[i - 1].pos) / dt
+            count = count + 1
+        end
+    end
+    if count == 0 then return Vector3.zero end
+    local finalVel = vel / count
+    if finalVel.Y > 150 then
+        return Vector3.new(finalVel.X * 1.15, math.clamp(finalVel.Y * 0.85, 0, 400), finalVel.Z * 1.15)
+    end
+    return finalVel
+end
+
+local function predictPosition(targetPart, rootPart)
+    if not targetPart then return Vector3.zero end
+    local char = targetPart.Parent
+    local pl = char and Players:GetPlayerFromCharacter(char)
+    if not pl then return targetPart.Position end
+    
+    local vel = calculateVelocity(pl)
+    local ping = getPing()
+    if ping > 1 then ping = ping + 0.15 end
+    if ping < 0 then ping = 0.1 end
+    
+    return targetPart.Position + (vel * ping * 1.2)
+end
+
+local function isShotgun()
+    local char = LocalPlayer.Character
+    if not char then return false end
+    for _, tool in ipairs(char:GetChildren()) do
+        if tool:IsA("Tool") then
+            local ammoType = tool:GetAttribute("AmmoType")
+            if ammoType == "shotgun" or ammoType == "shootgun" then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function getClosestTarget()
+    local bestTarget = nil
+    local shortestDist = FOVRadius
+    local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= LocalPlayer and pl.Character then
+            local char = pl.Character
+            local head = char:FindFirstChild("Head")
+            local hum = char:FindFirstChild("Humanoid")
+            if head and hum and hum.Health > 0 then
+                local screenPos, onScreen = Camera:WorldToViewportPoint(head.Position)
+                if onScreen and screenPos.Z > 0 then
+                    local screenDist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                    if screenDist <= FOVRadius and screenDist < shortestDist then
+                        shortestDist = screenDist
+                        bestTarget = pl
+                    end
+                end
+            end
+        end
+    end
+    return bestTarget
+end
+
+-- ==========================================
+-- ✅ JUIX SILENT AIM HOOK (COMBAT)
+-- ==========================================
+local RemoteFolder = ReplicatedStorage:FindFirstChild("Remotes")
+local SendRemote = RemoteFolder and RemoteFolder:FindFirstChild("Send")
+
+if SendRemote and hookfunction then
+    local originalFireServer
+    originalFireServer = hookfunction(SendRemote.FireServer, function(self, ...)
+        if self ~= SendRemote then return originalFireServer(self, ...) end
+        local args = {...}
+        
+        if SilentAimEnabled and args[2] == "shoot_gun" and CurrentLockedTarget then
+            local targetChar = CurrentLockedTarget.Character
+            local head = targetChar and targetChar:FindFirstChild("Head")
+            local root = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
+            local hum = targetChar and targetChar:FindFirstChild("Humanoid")
+            
+            if head and root and hum and hum.Health > 0 then
+                local predPos = predictPosition(head, root)
+                local myHead = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("Head")
+                local startOrigin = myHead and myHead.Position or nil
+                
+                if isShotgun() then
+                    args[4] = CFrame.new(startOrigin, predPos)
+                    local spreadTable = {}
+                    for i = 1, 6 do
+                        local randomOffset = Vector3.new(math.random(-2, 2) * 0.03, math.random(-2, 2) * 0.03, math.random(-2, 2) * 0.03)
+                        table.insert(spreadTable, {
+                            [1] = { Instance = head, Normal = Vector3.new(0, 1, 0), Position = predPos + randomOffset }
+                        })
+                    end
+                    args[5] = spreadTable
+                else
+                    args[4] = CFrame.new(startOrigin, predPos)
+                    args[5] = { [1] = { [1] = { Instance = head, Normal = Vector3.new(0, 1, 0), Position = predPos } } }
+                end
+                
+                task.spawn(function()
+                    local beam = Instance.new("Part")
+                    beam.Anchored = true
+                    beam.CanCollide = false
+                    beam.Size = Vector3.new(0.08, 0.08, (predPos - startOrigin).Magnitude)
+                    beam.CFrame = CFrame.new(startOrigin, predPos) * CFrame.new(0, 0, -beam.Size.Z / 2)
+                    beam.Material = Enum.Material.Neon
+                    beam.Transparency = 0.35
+                    beam.Color = Color3.fromRGB(255, 0, 0)
+                    beam.Parent = Workspace
+                    Debris:AddItem(beam, 0.5)
+                end)
+            end
+        end
+        return originalFireServer(self, unpack(args))
+    end)
+end
+
+-- ==========================================
+-- ✅ JUIX FOV & BOX TRACER RENDERING
+-- ==========================================
+RunService.RenderStepped:Connect(function()
+    local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    
+    if FOVCircle then
+        FOVCircle.Visible = fovEnabled
+        if fovEnabled then
+            FOVCircle.Position = center
+            FOVCircle.Radius = FOVRadius
+        end
+    end
+
+    CurrentLockedTarget = (SilentAimEnabled or VisualLockEnabled) and getClosestTarget() or nil
+    
+    for _, line in ipairs(BoxTracerLines) do
+        line.Visible = false
+    end
+    TargetTracerLine.Visible = false
+
+    if CurrentLockedTarget and CurrentLockedTarget.Character then
+        local targetChar = CurrentLockedTarget.Character
+        local hrp = targetChar:FindFirstChild("HumanoidRootPart")
+        local head = targetChar:FindFirstChild("Head")
+        local targetPart = head or hrp
+        
+        if targetPart then
+            local tPos, tOn = Camera:WorldToViewportPoint(targetPart.Position)
+            
+            if tOn and tPos.Z > 0 then
+                if VisualLockEnabled then
+                    TargetTracerLine.From = center
+                    TargetTracerLine.To = Vector2.new(tPos.X, tPos.Y)
+                    TargetTracerLine.Visible = true
+                end
+                
+                local headTop, _ = Camera:WorldToViewportPoint(targetPart.Position + Vector3.new(0, 0.5, 0))
+                local headBottom, _ = Camera:WorldToViewportPoint(targetPart.Position - Vector3.new(0, 0.5, 0))
+                local targetY = Vector2.new(tPos.X, tPos.Y)
+                
+                local halfHeight = (headTop.Y - headBottom.Y) / 2
+                local boxWidth = math.clamp(halfHeight, 8, 25)
+                local boxHeight = math.clamp(halfHeight, 8, 25)
+                
+                local topLeft = Vector2.new(targetY.X - boxWidth, targetY.Y - boxHeight)
+                local bottomRight = Vector2.new(targetY.X + boxWidth, targetY.Y + boxHeight)
+                local topRight = Vector2.new(targetY.X + boxWidth, targetY.Y - boxHeight)
+                local bottomLeft = Vector2.new(targetY.X - boxWidth, targetY.Y + boxHeight)
+                
+                BoxTracerLines[1].From, BoxTracerLines[1].To = topLeft, topRight
+                BoxTracerLines[2].From, BoxTracerLines[2].To = topRight, bottomRight
+                BoxTracerLines[3].From, BoxTracerLines[3].To = bottomRight, bottomLeft
+                BoxTracerLines[4].From, BoxTracerLines[4].To = bottomLeft, topLeft
+                
+                for i = 1, 4 do
+                    BoxTracerLines[i].Visible = true
+                end
+            end
+        end
+    end
+end)
+
+-- ==========================================
+-- COMBAT TAB
+-- ==========================================
+TabCombat:Section({ Title = "Juix Silent Aim" })
+
+TabCombat:Toggle({
+    Title = "Enable Silent Aim",
+    Default = false,
+    Callback = function(state)
+        SilentAimEnabled = state
+        CurrentLockedTarget = nil
+        WindUI:Notify({ Title = "TOM HUB", Content = state and "Silent Aim ENABLED" or "Silent Aim DISABLED", Duration = 1.5 })
+    end
+})
+
+TabCombat:Toggle({
+    Title = "Red Line Lock + Box Tracer",
+    Default = false,
+    Callback = function(state)
+        VisualLockEnabled = state
+        CurrentLockedTarget = nil
+    end
+})
+
+TabCombat:Slider({
+    Title = "FOV Radius",
+    Step = 5,
+    Value = { Min = 20, Max = 800, Default = 120 },
+    Callback = function(value) FOVRadius = value end
+})
+
+TabCombat:Section({ Title = "Gun Options" })
+local noRecoilEnabled = false
+
+TabCombat:Toggle({
+    Title = "No Recoil / Spread",
+    Default = false,
+    Callback = function(state)
+        noRecoilEnabled = state
+        WindUI:Notify({ Title = "TOM HUB", Content = state and "No Recoil ENABLED" or "No Recoil DISABLED", Duration = 1.5 })
+    end
+})
+
+task.spawn(function()
+    while true do
+        if noRecoilEnabled then
+            pcall(function()
+                local char = LocalPlayer.Character
+                local backpack = LocalPlayer:FindFirstChild("Backpack")
+                for _, container in ipairs({char, backpack}) do
+                    if container then
+                        for _, tool in ipairs(container:GetChildren()) do
+                            if tool:IsA("Tool") then
+                                for _, v in ipairs(tool:GetDescendants()) do
+                                    if (v:IsA("NumberValue") or v:IsA("IntValue")) and (v.Name:lower():find("recoil") or v.Name:lower():find("spread") or v.Name:lower():find("shake")) then
+                                        v.Value = 0
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end)
+        end
+        task.wait(0.5)
+    end
+end)
+
+-- ==========================================
+-- GENERAL TAB: ANTI KILL (Juix Style)
+-- ==========================================
+TabGeneral:Section({ Title = "Protection" })
+
+local AntiKillEnabled = false
+local UndergroundPos = nil
+local IsFlickering = false
+
+local function isDowned()
+    local char = LocalPlayer.Character
+    if not char then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+    return hum.Health <= 0 or hum:GetAttribute("HasBeenDowned") or hum:GetAttribute("IsDead")
+end
+
+local function teleportUnderground()
+    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    UndergroundPos = hrp.CFrame + Vector3.new(0, -55, 0)
+    hrp.CFrame = UndergroundPos
+end
+
+local function flickerAndMove()
+    if IsFlickering then return end
+    IsFlickering = true
+    
+    task.spawn(function()
+        while IsFlickering and AntiKillEnabled and isDowned() do
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if not hum or hum.Health <= 0 then break end
+            
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp and UndergroundPos then
+                local angle = math.random() * math.pi * 2
+                local offset = Vector3.new(math.cos(angle), 0, math.sin(angle)) * 30
+                local targetPos = UndergroundPos.Position + offset
+                hrp.CFrame = CFrame.new(targetPos)
+                task.wait(0.05)
+                hrp.CFrame = UndergroundPos
+            end
+            task.wait(0.1)
+        end
+        IsFlickering = false
+    end)
+end
+
+TabGeneral:Toggle({
+    Title = "Anti Kill (Underground Protection)",
+    Default = false,
+    Callback = function(state)
+        AntiKillEnabled = state
+        if not state then
+            IsFlickering = false
+            UndergroundPos = nil
+            pcall(function()
+                local char = LocalPlayer.Character
+                if char then
+                    for _, part in ipairs(char:GetDescendants()) do
+                        if part:IsA("BasePart") then part.CanCollide = true end
+                    end
+                end
+            end)
+        end
+        WindUI:Notify({ Title = "TOM HUB", Content = state and "Anti Kill ENABLED" or "Anti Kill DISABLED", Duration = 1.5 })
+    end
+})
+
+RunService.Heartbeat:Connect(function()
+    if not AntiKillEnabled then return end
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    if isDowned() then
+        if not UndergroundPos then teleportUnderground() end
+        flickerAndMove()
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") then part.CanCollide = false end
+        end
+    else
+        IsFlickering = false
+        UndergroundPos = nil
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") then part.CanCollide = true end
+        end
+    end
+end)
+
+-- ==========================================
+-- PLAYER TAB: SPEED & ESP (Juix Style)
+-- ==========================================
+TabPlayer:Section({ Title = "Movement" })
+
+local SpeedHackEnabled = false
+local SpeedMultiplier = 0.1
+
+TabPlayer:Toggle({
+    Title = "Speed Hack",
+    Default = false,
+    Callback = function(state)
+        SpeedHackEnabled = state
+        WindUI:Notify({ Title = "TOM HUB", Content = state and "Speed Hack ENABLED" or "Speed Hack DISABLED", Duration = 1.5 })
+    end
+})
+
+TabPlayer:Slider({
+    Title = "Speed Multiplier",
+    Step = 0.5,
+    Value = { Min = 1, Max = 5, Default = 2 },
+    Callback = function(value) SpeedMultiplier = value * 0.05 end
+})
+
+RunService.RenderStepped:Connect(function()
+    if SpeedHackEnabled and LocalPlayer.Character then
+        local hum = LocalPlayer.Character:FindFirstChild("Humanoid")
+        local root = LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if hum and root and hum.MoveDirection.Magnitude > 0 then
+            root.CFrame = root.CFrame + (hum.MoveDirection.Unit * SpeedMultiplier)
+        end
+    end
+end)
+
+-- Auto Pickup
+TabPlayer:Section({ Title = "Functions" })
+local AutoPickupEnabled = false
+
+task.spawn(function()
+    while true do
+        if AutoPickupEnabled then
+            pcall(function()
+                local character = LocalPlayer.Character
+                local root = character and (character:FindFirstChild("HumanoidRootPart") or character:FindFirstChild("Torso"))
+                if root then
+                    local droppedFolder = Workspace:FindFirstChild("DroppedItems")
+                    if droppedFolder then
+                        for _, item in ipairs(droppedFolder:GetChildren()) do
+                            local targetPart = item:IsA("Model") and (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart")) or item
+                            if targetPart then
+                                local prompt = item:FindFirstChildOfClass("ProximityPrompt") or targetPart:FindFirstChildOfClass("ProximityPrompt")
+                                if prompt then fireproximityprompt(prompt) end
+                                local touchPart = item:FindFirstChild("PickUpZone") or targetPart
+                                if touchPart then
+                                    firetouchinterest(root, touchPart, 0)
+                                    firetouchinterest(root, touchPart, 1)
+                                end
+                            end
+                        end
+                    end
+                end
+            end)
+            task.wait(0.2)
+        else
+            task.wait(1)
+        end
+    end
+end)
+
+TabPlayer:Toggle({
+    Title = "Auto Pickup Items",
+    Default = false,
+    Callback = function(state)
+        AutoPickupEnabled = state
+        WindUI:Notify({ Title = "TOM HUB", Content = state and "Auto Pick ENABLED" or "Auto Pick DISABLED", Duration = 1.5 })
+    end
+})
+
+-- ==========================================
+-- ✅ JUIX STYLE ESP (Player + Items + Inventory)
+-- ==========================================
+TabPlayer:Section({ Title = "Visual ESP (Juix Style)" })
+
+-- Player ESP Variables
+local ESPObjects = {}
+local ESP_Name = false
+local ESP_Distance = false
+local ESP_Health = false
+local ESP_Highlight = false
+
+-- Item ESP Variables (Dropped Items)
+local ItemESPObjects = {}
+local ItemESPEnabled = false
+local MaxItemESPDist = 100
+
+-- Inventory ESP Variables (Juix Style)
+local InventoryESPEnabled = false
+local WeaponRegistry = {}
+local PlayerBillboards = {}
+
+local RarityColors = {
+    Common = Color3.fromRGB(255, 255, 255),
+    Uncommon = Color3.fromRGB(99, 255, 52),
+    Rare = Color3.fromRGB(51, 170, 255),
+    Epic = Color3.fromRGB(237, 44, 255),
+    Legendary = Color3.fromRGB(255, 150, 0),
+    Omega = Color3.fromRGB(255, 20, 51)
+}
+
+-- Register Items for Inventory ESP
+local function registerItems(folder)
+    if not folder then return end
+    pcall(function()
+        for _, tool in ipairs(folder:GetChildren()) do
+            if tool:IsA("Tool") then
+                local displayName = tool:GetAttribute("DisplayName") or tool.Name
+                local rarity = tool:GetAttribute("RarityName") or "Common"
+                local imageId = tool:GetAttribute("ImageId") or "rbxassetid://7072725737"
+                local key = displayName .. "_" .. rarity
+                WeaponRegistry[key] = { Name = displayName, Rarity = rarity, ImageId = imageId }
+            end
+        end
+    end)
+end
+
+local function getWeaponInfo(tool)
+    if not tool or not tool:IsA("Tool") then return nil end
+    local displayName = tool:GetAttribute("DisplayName") or tool.Name
+    local rarity = tool:GetAttribute("RarityName") or "Common"
+    local key = displayName .. "_" .. rarity
+    return WeaponRegistry[key]
+end
+
+-- Create Billboard for Inventory ESP
+local function createBillboardForPlayer(player)
+    if not InventoryESPEnabled or player == LocalPlayer then return end
+    
+    local char = player.Character
+    if not char then return end
+    
+    local head = char:FindFirstChild("HumanoidRootPart")
+    if not head then return end
+    
+    if PlayerBillboards[player] then
+        pcall(function() PlayerBillboards[player]:Destroy() end)
+        PlayerBillboards[player] = nil
+    end
+    
+    pcall(function()
+        local gui = Instance.new("BillboardGui")
+        gui.Name = "TomHubInventoryESP"
+        gui.Adornee = head
+        gui.Size = UDim2.new(0, 90, 0, 20)
+        gui.StudsOffset = Vector3.new(0, -5, 0)
+        gui.AlwaysOnTop = true
+        gui.Parent = char
+        gui:ClearAllChildren()
+        
+        local layout = Instance.new("UIListLayout", gui)
+        layout.FillDirection = Enum.FillDirection.Horizontal
+        layout.SortOrder = Enum.SortOrder.LayoutOrder
+        layout.Padding = UDim.new(0, 5)
+        layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+        
+        local tools = {}
+        if player:FindFirstChild("Backpack") then
+            for _, t in ipairs(player.Backpack:GetChildren()) do
+                if t:IsA("Tool") and t.Name ~= "Fists" then table.insert(tools, t) end
+            end
+        end
+        for _, t in ipairs(char:GetChildren()) do
+            if t:IsA("Tool") and t.Name ~= "Fists" then table.insert(tools, t) end
+        end
+        
+        for _, tool in ipairs(tools) do
+            local weaponInfo = getWeaponInfo(tool)
+            if weaponInfo then
+                local img = Instance.new("ImageLabel", gui)
+                img.Size = UDim2.new(0, 20, 0, 20)
+                img.BackgroundTransparency = 0.1
+                img.Image = weaponInfo.ImageId
+                img.BackgroundColor3 = Color3.fromRGB(240, 248, 255)
+                
+                Instance.new("UICorner", img).CornerRadius = UDim.new(0, 10)
+                
+                local stroke = Instance.new("UIStroke", img)
+                stroke.Color = RarityColors[weaponInfo.Rarity] or Color3.new(1, 1, 1)
+                stroke.Thickness = 2
+            end
+        end
+        
+        PlayerBillboards[player] = gui
+    end)
+end
+
+local function refreshInventoryESP()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if InventoryESPEnabled then
+            createBillboardForPlayer(p)
+        else
+            if PlayerBillboards[p] then
+                pcall(function() PlayerBillboards[p]:Destroy() end)
+                PlayerBillboards[p] = nil
+            end
+        end
+    end
+end
+
+-- Register all items on load
+task.spawn(function()
+    local items = ReplicatedStorage:WaitForChild("Items", 15)
+    if items then
+        for _, folderName in ipairs({"gun", "melee", "throwable", "consumable"}) do
+            local folder = items:FindFirstChild(folderName)
+            if folder then
+                registerItems(folder)
+            end
+        end
+    end
+end)
+
+-- Item ESP Functions
+local function getItemRarityColor(item)
+    if item.Name == "Money" then return Color3.fromRGB(0, 255, 0) end
+    local itemsFolder = ReplicatedStorage:FindFirstChild("Items")
+    if itemsFolder then
+        for _, folder in ipairs(itemsFolder:GetChildren()) do
+            if folder:IsA("Folder") then
+                local itemData = folder:FindFirstChild(item.Name)
+                if itemData and itemData:GetAttribute("RarityName") then
+                    local rarity = itemData:GetAttribute("RarityName")
+                    return RarityColors[rarity] or Color3.fromRGB(255, 255, 255)
+                end
+            end
+        end
+    end
+    return Color3.fromRGB(255, 255, 255)
+end
+
+local function cleanupItemESP()
+    for item, data in pairs(ItemESPObjects) do
+        if not item or not item.Parent then
+            if data.circle then pcall(function() data.circle:Remove() end) end
+            if data.innerCircle then pcall(function() data.innerCircle:Remove() end) end
+            if data.nameText then pcall(function() data.nameText:Remove() end) end
+            if data.amountText then pcall(function() data.amountText:Remove() end) end
+            if data.highlight then pcall(function() data.highlight:Destroy() end) end
+            ItemESPObjects[item] = nil
+        end
+    end
+end
+
+local function RemovePlayerESP(player)
+    pcall(function()
+        local data = ESPObjects[player]
+        if data then
+            if data.NameText then data.NameText:Remove() end
+            if data.DistText then data.DistText:Remove() end
+            if data.HealthBg then data.HealthBg:Remove() end
+            if data.HealthFill then data.HealthFill:Remove() end
+            if data.Highlight then data.Highlight:Destroy() end
+            ESPObjects[player] = nil
+        end
+    end)
+end
+
+local function CreatePlayerESP(player)
+    if player == LocalPlayer or ESPObjects[player] then return end
+    
+    local data = {
+        NameText = Drawing.new("Text"),
+        DistText = Drawing.new("Text"),
+        HealthBg = Drawing.new("Square"),
+        HealthFill = Drawing.new("Square"),
+        Highlight = nil
+    }
+
+    data.NameText.Center = true; data.NameText.Outline = true
+    data.NameText.OutlineColor = Color3.fromRGB(0, 0, 0); data.NameText.Color = Color3.fromRGB(255, 255, 255); data.NameText.Font = 4
+
+    data.DistText.Size = 14; data.DistText.Center = true; data.DistText.Outline = true
+    data.DistText.OutlineColor = Color3.fromRGB(0, 0, 0); data.DistText.Color = Color3.fromRGB(200, 200, 200); data.DistText.Font = 4
+
+    data.HealthBg.Filled = false; data.HealthBg.Thickness = 1; data.HealthBg.Color = Color3.fromRGB(50, 50, 50); data.HealthBg.Transparency = 0.8
+    data.HealthFill.Filled = true; data.HealthFill.Transparency = 0.8
+
+    ESPObjects[player] = data
+end
+
+-- Main ESP Render Loop
+RunService.RenderStepped:Connect(function()
+    -- 1. Player ESP Logic
+    local myChar = LocalPlayer.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local myPos = myRoot and myRoot.Position or Vector3.zero
+
+    for player, data in pairs(ESPObjects) do
+        local char = player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+        if hrp and hum and hum.Health > 0 then
+            local screenPos, onScreen = Camera:WorldToViewportPoint(hrp.Position)
+            
+            if not onScreen or screenPos.Z <= 0 then
+                data.NameText.Visible = false; data.DistText.Visible = false
+                data.HealthBg.Visible = false; data.HealthFill.Visible = false
+                if data.Highlight then data.Highlight.Enabled = false end
+                continue
+            end
+
+            local x, y = screenPos.X, screenPos.Y
+            local distance = (hrp.Position - myPos).Magnitude
+            local healthPercent = math.clamp(hum.Health / (hum.MaxHealth > 0 and hum.MaxHealth or 1), 0, 1)
+            local barWidth, barHeight = 60, 4
+            local startX, startY = x - (barWidth / 2), y - 35
+
+            if ESP_Highlight then
+                if not data.Highlight or not data.Highlight.Parent then
+                    local highlight = Instance.new("Highlight")
+                    highlight.Name = "TomHubHighlight"
+                    highlight.Adornee = char
+                    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                    highlight.FillTransparency = 0.7
+                    highlight.OutlineTransparency = 0
+                    highlight.FillColor = Color3.fromRGB(0, 170, 255)
+                    highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+                    highlight.Parent = char
+                    data.Highlight = highlight
+                end
+                data.Highlight.Enabled = true
+            elseif data.Highlight then
+                data.Highlight.Enabled = false
+            end
+
+            if ESP_Health then
+                data.HealthBg.Position = Vector2.new(startX, startY - 2)
+                data.HealthBg.Size = Vector2.new(barWidth, barHeight)
+                data.HealthBg.Visible = true
+                data.HealthFill.Position = Vector2.new(startX, startY - 2)
+                data.HealthFill.Size = Vector2.new(barWidth * healthPercent, barHeight)
+                data.HealthFill.Color = Color3.fromHSV(healthPercent * 0.333, 0.8, 0.9)
+                data.HealthFill.Visible = true
+            else
+                data.HealthBg.Visible = false; data.HealthFill.Visible = false
+            end
+
+            if ESP_Name then
+                local scale = math.clamp(distance / 50, 0, 1)
+                local textSize = math.floor(42 - (42 - 14) * scale)
+                data.NameText.Size = textSize
+                data.NameText.Text = player.Name
+                data.NameText.Position = Vector2.new(x, startY - 18)
+                data.NameText.Visible = true
+            else
+                data.NameText.Visible = false
+            end
+
+            if ESP_Distance then
+                data.DistText.Text = string.format("%.0f studs", distance)
+                data.DistText.Position = Vector2.new(x, y + 20)
+                data.DistText.Visible = true
+            else
+                data.DistText.Visible = false
+            end
+        else
+            data.NameText.Visible = false; data.DistText.Visible = false
+            data.HealthBg.Visible = false; data.HealthFill.Visible = false
+            if data.Highlight then data.Highlight.Enabled = false end
+        end
+    end
+
+    -- 2. Item ESP Logic (Dropped Items)
+    cleanupItemESP()
+    local droppedFolder = Workspace:FindFirstChild("DroppedItems")
+    if not droppedFolder or not ItemESPEnabled then return end
+    
+    local myRootItem = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not myRootItem then return end
+    
+    for item, data in pairs(ItemESPObjects) do
+        data.circle.Visible = false
+        data.innerCircle.Visible = false
+        data.nameText.Visible = false
+        data.amountText.Visible = false
+        if data.highlight then data.highlight.Enabled = false end
+    end
+    
+    local itemsToDraw = {}
+    for _, item in ipairs(droppedFolder:GetChildren()) do
+        if item:IsA("Model") and item:FindFirstChild("PickUpZone") and not item:GetAttribute("Locked") then
+            local pos = item.PickUpZone.Position
+            local dist = (pos - myRootItem.Position).Magnitude
+            table.insert(itemsToDraw, {item = item, dist = dist})
+        end
+    end
+    
+    table.sort(itemsToDraw, function(a, b) return a.dist < b.dist end)
+    
+    for i = 1, math.min(20, #itemsToDraw) do
+        local itemData = itemsToDraw[i]
+        local item = itemData.item
+        local data = ItemESPObjects[item]
+        
+        if not data then
+            data = {
+                circle = Drawing.new("Circle"),
+                innerCircle = Drawing.new("Circle"),
+                nameText = Drawing.new("Text"),
+                amountText = Drawing.new("Text")
+            }
+            data.circle.Thickness = 2; data.circle.Transparency = 0.7; data.circle.Filled = false
+            data.innerCircle.Thickness = 2; data.innerCircle.Transparency = 1; data.innerCircle.Filled = true
+            data.nameText.Outline = true; data.nameText.OutlineColor = Color3.fromRGB(0, 0, 0)
+            data.nameText.Center = true; data.nameText.Size = 16; data.nameText.Font = 4
+            data.amountText.Outline = true; data.amountText.OutlineColor = Color3.fromRGB(0, 0, 0)
+            data.amountText.Center = true; data.amountText.Size = 13; data.amountText.Color = Color3.fromRGB(200, 200, 200)
+            ItemESPObjects[item] = data
+        end
+        
+        if not data.highlight or not data.highlight.Parent then
+            local highlight = Instance.new("Highlight")
+            highlight.Name = "ItemESP_Highlight"
+            highlight.FillTransparency = 0.5
+            highlight.OutlineTransparency = 0.1
+            highlight.Adornee = item
+            highlight.Parent = item
+            data.highlight = highlight
+        end
+        
+        local screenPos, onScreen = Camera:WorldToViewportPoint(item.PickUpZone.Position)
+        if onScreen then
+            local rarityColor = getItemRarityColor(item)
+            local scale = math.clamp(MaxItemESPDist / screenPos.Z, 3, 6)
+            
+            if data.highlight then
+                data.highlight.FillColor = rarityColor
+                data.highlight.OutlineColor = rarityColor
+                data.highlight.Enabled = true
+            end
+            
+            data.circle.Position = Vector2.new(screenPos.X, screenPos.Y)
+            data.circle.Radius = scale + 5
+            data.circle.Color = rarityColor
+            data.circle.Visible = true
+            
+            data.innerCircle.Position = Vector2.new(screenPos.X, screenPos.Y)
+            data.innerCircle.Radius = scale
+            data.innerCircle.Color = rarityColor
+            data.innerCircle.Visible = true
+            
+            data.nameText.Color = rarityColor
+            data.nameText.Position = Vector2.new(screenPos.X, screenPos.Y - scale - 20)
+            data.nameText.Text = item.Name
+            data.nameText.Visible = true
+            
+            local amount = item:GetAttribute("Amount") or 1
+            data.amountText.Position = Vector2.new(screenPos.X, screenPos.Y + scale + 15)
+            data.amountText.Text = amount > 1 and "[" .. tostring(amount) .. "]" or ""
+            data.amountText.Visible = amount > 1
+        end
+    end
+end)
+
+-- Player ESP Toggles
+TabPlayer:Toggle({ Title = "Player Name", Default = false, Callback = function(state) ESP_Name = state; if state then for _, pl in ipairs(Players:GetPlayers()) do if pl ~= LocalPlayer then CreatePlayerESP(pl) end end end end })
+TabPlayer:Toggle({ Title = "Distance", Default = false, Callback = function(state) ESP_Distance = state end })
+TabPlayer:Toggle({ Title = "Health Bar", Default = false, Callback = function(state) ESP_Health = state end })
+TabPlayer:Toggle({ Title = "Highlight (Chams)", Default = false, Callback = function(state)
+    ESP_Highlight = state
+    if not state then for _, data in pairs(ESPObjects) do if data.Highlight then data.Highlight:Destroy() data.Highlight = nil end end end
+end })
+
+-- Item ESP Toggle (Dropped Items)
+TabPlayer:Toggle({
+    Title = "Item ESP (Dropped)",
+    Default = false,
+    Callback = function(state)
+        ItemESPEnabled = state
+        if not state then
+            for item, data in pairs(ItemESPObjects) do
+                if data.circle then pcall(function() data.circle:Remove() end) end
+                if data.innerCircle then pcall(function() data.innerCircle:Remove() end) end
+                if data.nameText then pcall(function() data.nameText:Remove() end) end
+                if data.amountText then pcall(function() data.amountText:Remove() end) end
+                if data.highlight then pcall(function() data.highlight:Destroy() end) end
+            end
+            ItemESPObjects = {}
+        end
+        WindUI:Notify({ Title = "TOM HUB", Content = state and "Item ESP ENABLED" or "Item ESP DISABLED", Duration = 1.5 })
+    end
+})
+
+-- Inventory ESP Toggle (Player Weapons)
+TabPlayer:Toggle({
+    Title = "Inventory Viewer (Player Weapons)",
+    Default = false,
+    Callback = function(state)
+        InventoryESPEnabled = state
+        refreshInventoryESP()
+        WindUI:Notify({ Title = "TOM HUB", Content = state and "Inventory Viewer ENABLED" or "Inventory Viewer DISABLED", Duration = 1.5 })
+    end
+})
+
+Players.PlayerAdded:Connect(function(player)
+    player.CharacterAdded:Connect(function()
+        task.wait(0.2)
+        if ESP_Name or ESP_Distance or ESP_Health or ESP_Highlight then
+            CreatePlayerESP(player)
+        end
+        if InventoryESPEnabled then
+            createBillboardForPlayer(player)
+        end
+    end)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    RemovePlayerESP(player)
+    if PlayerBillboards[player] then
+        pcall(function() PlayerBillboards[player]:Destroy() end)
+        PlayerBillboards[player] = nil
+    end
+end)
+
+-- ==========================================
+-- SETTINGS TAB
+-- ==========================================
+TabSettings:Section({ Title = "Optimization & FPS" })
+
+TabSettings:Toggle({
+    Title = "Optimize FPS",
+    Default = false,
+    Callback = function(state)
+        pcall(function()
+            local lighting = game:GetService("Lighting")
+            if state then
+                lighting.GlobalShadows = false
+                lighting.FogEnd = 9e9
+                for _, v in ipairs(Workspace:GetDescendants()) do
+                    if v:IsA("BasePart") then v.Material = Enum.Material.SmoothPlastic; v.Reflectance = 0 end
+                end
+            else
+                lighting.GlobalShadows = true
+            end
+        end)
+    end
+})
+
+local enabledSkip = false
+TabSettings:Toggle({ Title = "Crate Skip", Default = false, Callback = function(state) enabledSkip = state end })
+
+task.spawn(function()
+    while true do
+        if enabledSkip then
+            pcall(function()
+                local modules = ReplicatedStorage:FindFirstChild("Modules")
+                local crateMod = modules and modules:FindFirstChild("Game") and modules.Game:FindFirstChild("CrateSystem") and modules.Game.CrateSystem:FindFirstChild("Crate")
+                if crateMod then
+                    local CrateController = require(crateMod)
+                    if CrateController and CrateController.class and CrateController.class.objects then
+                        for _, crate in pairs(CrateController.class.objects) do
+                            if crate.states and crate.states.open then crate.states.open.set(true) end
+                            if CrateController.skipping and CrateController.skipping.set then CrateController.skipping.set(true) end
+                        end
+                    end
+                end
+            end)
+            task.wait(0.1)
+        else
+            task.wait(1)
+        end
+    end
+end)
+
+print("✓ TOM HUB LOADED!")
+print("✓ Exact Juix FOV Circle & Box Tracer Added")
+print("✓ Exact Juix Player ESP (Distance-scaled Name, Health, Highlight)")
+print("✓ Exact Juix Item ESP (Dropped Items with Rarity Colors)")
+print("✓ Exact Juix Inventory Viewer (Player Weapons with Rarity Borders)")
+print("✓ Juix Silent Aim Integrated (Shotgun Support + Prediction)")
+print("✓ Speed in PLAYER tab | Jump Power REMOVED")
+print("✓ Juix Anti Kill added to GENERAL tab")
